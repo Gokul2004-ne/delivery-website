@@ -1,0 +1,662 @@
+const path = require("path");
+const crypto = require("crypto");
+const express = require("express");
+const cors = require("cors");
+const dotenv = require("dotenv");
+const Razorpay = require("razorpay");
+
+const db = require("./db");
+const { PRICING_CONFIG, calculateDeliveryFee } = require("./config/pricingConfig");
+const {
+  geocodeAddress,
+  reverseGeocode,
+  searchAddressSuggestions,
+  getRoadDistanceKm
+} = require("./services/distanceService");
+
+// Load environment variables from backend/.env
+dotenv.config({ path: path.join(__dirname, ".env") });
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Allow requests from the React (Vite) dev server
+app.use(
+  cors({
+    origin: process.env.FRONTEND_URL || "http://localhost:5173"
+  })
+);
+app.use(express.json());
+
+/**
+ * Validates customer name, 10-digit phone number, and address.
+ */
+function validateCustomerInput(body) {
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const phone = typeof body?.phone === "string" ? body.phone.trim() : "";
+  const address = typeof body?.address === "string" ? body.address.trim() : "";
+
+  if (!name) return { error: "Name is required." };
+  if (!/^\d{10}$/.test(phone)) return { error: "Phone number must be exactly 10 digits." };
+  if (!address) return { error: "Address is required." };
+
+  return { data: { name, phone, address } };
+}
+
+/**
+ * Attaches live feeBreakdown (deliveryCharge, outOfRange) to a customer record.
+ */
+function enrichCustomer(customer, surgeEnabled) {
+  const feeBreakdown = calculateDeliveryFee(customer.distanceKm, surgeEnabled);
+  return {
+    ...customer,
+    feeBreakdown,
+    deliveryCharge: feeBreakdown && !feeBreakdown.outOfRange ? feeBreakdown.total : null,
+    outOfRange: Boolean(feeBreakdown?.outOfRange)
+  };
+}
+
+/**
+ * Validates explicit { lat, lng } coordinates sent from map pin / autocomplete selection.
+ */
+function parseExplicitCoords(body, fallbackAddress) {
+  const lat = body?.lat;
+  const lng = body?.lng;
+  if (lat === undefined || lat === null || lng === undefined || lng === null || lat === "" || lng === "") {
+    return null;
+  }
+
+  const numLat = Number(lat);
+  const numLng = Number(lng);
+  if (
+    !Number.isFinite(numLat) ||
+    !Number.isFinite(numLng) ||
+    numLat < -90 ||
+    numLat > 90 ||
+    numLng < -180 ||
+    numLng > 180
+  ) {
+    const err = new Error("Invalid latitude or longitude coordinates.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const displayName =
+    typeof body?.resolvedAddress === "string" && body.resolvedAddress.trim()
+      ? body.resolvedAddress.trim()
+      : fallbackAddress;
+
+  return { lat: numLat, lng: numLng, displayName };
+}
+
+/**
+ * Ensures a customer has lat/lng and road distance from the given store.
+ */
+async function syncCustomerDistance(customer, store) {
+  let lat = customer.lat;
+  let lng = customer.lng;
+  let resolvedAddress = customer.resolvedAddress || null;
+
+  if (lat === null || lng === null) {
+    const geo = await geocodeAddress(customer.address, store);
+    lat = geo.lat;
+    lng = geo.lng;
+    resolvedAddress = geo.displayName;
+  }
+
+  let distanceKm = null;
+  if (store && store.lat !== null && store.lng !== null) {
+    distanceKm = await getRoadDistanceKm({ lat: store.lat, lng: store.lng }, { lat, lng });
+  }
+
+  return { ...customer, lat, lng, resolvedAddress, distanceKm };
+}
+
+/**
+ * Creates a Razorpay client using test keys from .env.
+ */
+function getRazorpayClient() {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+
+  if (
+    !keyId ||
+    !keySecret ||
+    keyId.includes("your_key_id") ||
+    keySecret.includes("your_razorpay")
+  ) {
+    const err = new Error(
+      "Razorpay test keys are missing. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in backend/.env."
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  return new Razorpay({
+    key_id: keyId,
+    key_secret: keySecret
+  });
+}
+
+// Health check
+app.get("/api/health", (req, res) => {
+  res.json({ ok: true });
+});
+
+// GET /api/geocode?q=... - Address autocomplete suggestions via Nominatim
+app.get("/api/geocode", async (req, res) => {
+  try {
+    const q = typeof req.query.q === "string" ? req.query.q : "";
+    const results = await searchAddressSuggestions(q, db.getStore());
+    return res.json({ results });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      error: err.message || "Failed to search address suggestions."
+    });
+  }
+});
+
+// GET /api/reverse-geocode?lat=...&lng=... - Convert map pin coordinates to address label
+app.get("/api/reverse-geocode", async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return res.status(400).json({ error: "Valid lat and lng query parameters are required." });
+  }
+
+  try {
+    const result = await reverseGeocode(lat, lng);
+    return res.json({ result });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      error: err.message || "Failed to reverse geocode coordinates."
+    });
+  }
+});
+
+// GET /api/store - Return saved store address, surge state, and pricing config
+app.get("/api/store", (req, res) => {
+  res.json({
+    store: db.getStore(),
+    surgeEnabled: db.getSurgeEnabled(),
+    pricingConfig: PRICING_CONFIG
+  });
+});
+
+// PUT /api/store - Save/edit store address (geocoded) and/or toggle surge mode
+app.put("/api/store", async (req, res) => {
+  try {
+    // Allow updating surge toggle independently or alongside address
+    if (typeof req.body?.surgeEnabled === "boolean") {
+      db.setSurgeEnabled(req.body.surgeEnabled);
+    }
+
+    let store = db.getStore();
+    const rawAddress = req.body?.address;
+
+    if (rawAddress !== undefined) {
+      const address = typeof rawAddress === "string" ? rawAddress.trim() : "";
+      if (!address) {
+        return res.status(400).json({ error: "Store address is required." });
+      }
+
+      const explicit = parseExplicitCoords(req.body, address);
+      const geo = explicit || (await geocodeAddress(address));
+      store = db.saveStore({
+        address,
+        resolvedAddress: geo.displayName,
+        lat: geo.lat,
+        lng: geo.lng,
+        displayName: geo.displayName,
+        updatedAt: new Date().toISOString()
+      });
+
+      // Recalculate road distance for all existing customers from the new store location
+      const existingCustomers = db.getAllCustomers();
+      const updatedCustomers = [];
+      for (const customer of existingCustomers) {
+        try {
+          const synced = await syncCustomerDistance(customer, store);
+          updatedCustomers.push(synced);
+        } catch {
+          // Keep customer even if an older address fails to geocode during store update
+          updatedCustomers.push({ ...customer, distanceKm: null });
+        }
+      }
+      db.replaceAllCustomers(updatedCustomers);
+    }
+
+    const surgeEnabled = db.getSurgeEnabled();
+    const customers = db.getAllCustomers().map((c) => enrichCustomer(c, surgeEnabled));
+
+    return res.json({
+      store,
+      surgeEnabled,
+      pricingConfig: PRICING_CONFIG,
+      customers
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      error: err.message || "Failed to save store settings."
+    });
+  }
+});
+
+// GET /api/customers - Fetch all customers with computed delivery fees
+app.get("/api/customers", (req, res) => {
+  try {
+    const surgeEnabled = db.getSurgeEnabled();
+    const customers = db.getAllCustomers().map((c) => enrichCustomer(c, surgeEnabled));
+    res.json({ customers });
+  } catch {
+    res.status(500).json({ error: "Failed to load customers." });
+  }
+});
+
+// POST /api/customers - Create customer, geocode address, and calculate road distance
+app.post("/api/customers", async (req, res) => {
+  const { error, data } = validateCustomerInput(req.body);
+  if (error) {
+    return res.status(400).json({ error });
+  }
+
+  try {
+    const store = db.getStore();
+    const explicit = parseExplicitCoords(req.body, data.address);
+    const geo = explicit || (await geocodeAddress(data.address, store));
+    let distanceKm = null;
+
+    if (store && store.lat !== null && store.lng !== null) {
+      distanceKm = await getRoadDistanceKm(
+        { lat: store.lat, lng: store.lng },
+        { lat: geo.lat, lng: geo.lng }
+      );
+    }
+
+    const created = db.createCustomer({
+      ...data,
+      resolvedAddress: geo.displayName,
+      lat: geo.lat,
+      lng: geo.lng,
+      distanceKm
+    });
+
+    const customer = enrichCustomer(created, db.getSurgeEnabled());
+    return res.status(201).json({ customer });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      error: err.message || "Failed to save customer."
+    });
+  }
+});
+
+// PUT /api/customers/:id - Update customer, re-geocode, and recalculate distance
+app.put("/api/customers/:id", async (req, res) => {
+  const existing = db.getCustomerById(req.params.id);
+  if (!existing) {
+    return res.status(404).json({ error: "Customer not found." });
+  }
+
+  const { error, data } = validateCustomerInput(req.body);
+  if (error) {
+    return res.status(400).json({ error });
+  }
+
+  try {
+    const store = db.getStore();
+    const explicit = parseExplicitCoords(req.body, data.address);
+    const addressChanged = existing.address !== data.address;
+
+    let geo;
+    if (explicit) {
+      geo = explicit;
+    } else if (!addressChanged && existing.lat !== null && existing.lng !== null) {
+      // Preserve existing pinned coordinates if only name or phone changed
+      geo = {
+        lat: existing.lat,
+        lng: existing.lng,
+        displayName: existing.resolvedAddress || existing.address
+      };
+    } else {
+      geo = await geocodeAddress(data.address, store);
+    }
+
+    let distanceKm = null;
+    if (store && store.lat !== null && store.lng !== null) {
+      distanceKm = await getRoadDistanceKm(
+        { lat: store.lat, lng: store.lng },
+        { lat: geo.lat, lng: geo.lng }
+      );
+    }
+
+    const updated = db.updateCustomer(req.params.id, {
+      ...data,
+      resolvedAddress: geo.displayName,
+      lat: geo.lat,
+      lng: geo.lng,
+      distanceKm
+    });
+
+    const customer = enrichCustomer(updated, db.getSurgeEnabled());
+    return res.json({ customer });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      error: err.message || "Failed to update customer."
+    });
+  }
+});
+
+// DELETE /api/customers/:id - Delete a customer
+app.delete("/api/customers/:id", (req, res) => {
+  try {
+    const deleted = db.deleteCustomer(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: "Customer not found." });
+    }
+    return res.json({ message: "Customer deleted successfully." });
+  } catch {
+    return res.status(500).json({ error: "Failed to delete customer." });
+  }
+});
+
+// GET /api/customers/:id/delivery-fee - Return full fare breakdown for a customer
+app.get("/api/customers/:id/delivery-fee", async (req, res) => {
+  const store = db.getStore();
+  if (!store) {
+    return res.status(400).json({ error: "Please set your store address first." });
+  }
+
+  let customer = db.getCustomerById(req.params.id);
+  if (!customer) {
+    return res.status(404).json({ error: "Customer not found." });
+  }
+
+  try {
+    if (customer.distanceKm === null || customer.lat === null || customer.lng === null) {
+      const synced = await syncCustomerDistance(customer, store);
+      customer = db.updateCustomer(customer.id, {
+        lat: synced.lat,
+        lng: synced.lng,
+        distanceKm: synced.distanceKm
+      });
+    }
+
+    const surge =
+      req.query.surge !== undefined
+        ? req.query.surge === "true"
+        : db.getSurgeEnabled();
+
+    const breakdown = calculateDeliveryFee(customer.distanceKm, surge);
+    if (!breakdown) {
+      return res.status(400).json({ error: "Distance could not be calculated." });
+    }
+    if (breakdown.outOfRange) {
+      return res.status(400).json({ error: "Out of delivery range", breakdown });
+    }
+
+    return res.json({ breakdown, storeAddress: store.address });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      error: err.message || "Failed to calculate delivery fee."
+    });
+  }
+});
+
+// POST /api/customers/:id/generate-link - Create a Razorpay Test Mode Payment Link
+app.post("/api/customers/:id/generate-link", async (req, res) => {
+  const store = db.getStore();
+  if (!store) {
+    return res.status(400).json({ error: "Please set your store address first." });
+  }
+
+  let customer = db.getCustomerById(req.params.id);
+  if (!customer) {
+    return res.status(404).json({ error: "Customer not found." });
+  }
+
+  const rawProductAmount = Number(req.body?.productAmount);
+  if (!Number.isFinite(rawProductAmount) || rawProductAmount <= 0) {
+    return res.status(400).json({
+      error: "Product amount is required and must be greater than ₹0."
+    });
+  }
+  const productAmount = Math.round(rawProductAmount * 100) / 100;
+
+  try {
+    if (customer.distanceKm === null || customer.lat === null || customer.lng === null) {
+      const synced = await syncCustomerDistance(customer, store);
+      customer = db.updateCustomer(customer.id, {
+        lat: synced.lat,
+        lng: synced.lng,
+        distanceKm: synced.distanceKm
+      });
+    }
+
+    // Always recalculate the delivery charge on the backend (never trust client-sent fee)
+    const surge =
+      typeof req.body?.surge === "boolean" ? req.body.surge : db.getSurgeEnabled();
+    const breakdown = calculateDeliveryFee(customer.distanceKm, surge);
+
+    if (!breakdown) {
+      return res.status(400).json({ error: "Could not calculate delivery charge." });
+    }
+    if (breakdown.outOfRange) {
+      return res.status(400).json({ error: "Out of delivery range" });
+    }
+
+    const deliveryCharge = breakdown.total;
+    const total = Math.round((productAmount + deliveryCharge) * 100) / 100;
+
+    const razorpay = getRazorpayClient();
+
+    // Razorpay expects the total amount in paise (1 INR = 100 paise)
+    const amountInPaise = Math.round(total * 100);
+
+    const paymentLink = await razorpay.paymentLink.create({
+      amount: amountInPaise,
+      currency: "INR",
+      description: `Order for ${customer.name}: Product ₹${productAmount} + Delivery ₹${deliveryCharge}`,
+      customer: {
+        name: customer.name,
+        contact: `+91${customer.phone}`
+      },
+      notes: {
+        product_amount: String(productAmount),
+        delivery_charge: String(deliveryCharge),
+        distance_km: String(breakdown.distanceKm)
+      },
+      notify: {
+        sms: false,
+        email: false
+      }
+    });
+
+    const updated = db.updateCustomer(customer.id, {
+      productAmount,
+      deliveryCharge,
+      billedDeliveryCharge: deliveryCharge,
+      totalAmount: total,
+      paymentLinkId: paymentLink.id,
+      paymentLinkUrl: paymentLink.short_url,
+      status: "Link Generated"
+    });
+
+    return res.json({
+      customer: enrichCustomer(updated, surge),
+      breakdown,
+      totals: {
+        productAmount,
+        deliveryCharge,
+        total
+      },
+      paymentLink: {
+        id: paymentLink.id,
+        short_url: paymentLink.short_url
+      }
+    });
+  } catch (err) {
+    const status = err.statusCode || err.status || 500;
+    const message =
+      err?.error?.description ||
+      err?.message ||
+      "Failed to create Razorpay payment link.";
+    return res.status(status).json({ error: message });
+  }
+});
+
+// POST /api/create-order - Create a Razorpay Standard Checkout order
+app.post("/api/create-order", async (req, res) => {
+  const rawAmount = Number(req.body?.amount);
+  if (!Number.isInteger(rawAmount) || rawAmount < 100) {
+    return res.status(400).json({
+      error: "Amount must be an integer of at least 100 paise (₹1)."
+    });
+  }
+
+  const currency =
+    typeof req.body?.currency === "string" && req.body.currency.trim()
+      ? req.body.currency.trim().toUpperCase()
+      : "INR";
+
+  const rawReceipt =
+    typeof req.body?.receipt === "string" && req.body.receipt.trim()
+      ? req.body.receipt.trim().slice(0, 40)
+      : `rcpt_${Date.now()}`;
+
+  try {
+    const razorpay = getRazorpayClient();
+    const order = await razorpay.orders.create({
+      amount: rawAmount,
+      currency,
+      receipt: rawReceipt
+    });
+
+    return res.json({
+      order_id: order.id,
+      amount: order.amount,
+      currency: order.currency
+    });
+  } catch (err) {
+    const description = err?.error?.description || err?.message || "Failed to create Razorpay order.";
+    const isAuthError =
+      err?.statusCode === 401 ||
+      err?.status === 401 ||
+      /authentication failed|keys are missing/i.test(description);
+
+    return res.status(isAuthError ? 401 : 500).json({ error: description });
+  }
+});
+
+// POST /api/verify-payment - Verify Razorpay Standard Checkout HMAC-SHA256 signature
+app.post("/api/verify-payment", (req, res) => {
+  const {
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    customerId,
+    productAmount
+  } = req.body || {};
+
+  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    return res.status(400).json({
+      verified: false,
+      error: "Missing required fields: razorpay_order_id, razorpay_payment_id, and razorpay_signature."
+    });
+  }
+
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!keySecret || keySecret.includes("your_razorpay")) {
+    return res.status(401).json({
+      verified: false,
+      error: "Razorpay key secret is missing in backend/.env."
+    });
+  }
+
+  const expectedSignature = crypto
+    .createHmac("sha256", keySecret)
+    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+    .digest("hex");
+
+  const expectedBuf = Buffer.from(expectedSignature, "utf8");
+  const receivedBuf = Buffer.from(String(razorpay_signature), "utf8");
+  const signaturesMatch =
+    expectedBuf.length === receivedBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, receivedBuf);
+
+  if (!signaturesMatch) {
+    return res.status(400).json({
+      verified: false,
+      error: "Invalid payment signature. Payment not marked as paid."
+    });
+  }
+
+  // Optionally record verified payment on the existing customer document (no new DB tables)
+  let updatedCustomer = null;
+  if (customerId) {
+    const existing = db.getCustomerById(customerId);
+    if (existing) {
+      const updates = {
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+        paymentStatus: "Paid",
+        paidAt: new Date().toISOString()
+      };
+
+      const parsedProduct = Number(productAmount);
+      if (Number.isFinite(parsedProduct) && parsedProduct > 0) {
+        const fee = calculateDeliveryFee(existing.distanceKm, db.getSurgeEnabled());
+        if (fee && !fee.outOfRange) {
+          const cleanProduct = Math.round(parsedProduct * 100) / 100;
+          updates.productAmount = cleanProduct;
+          updates.billedDeliveryCharge = fee.total;
+          updates.totalAmount = Math.round((cleanProduct + fee.total) * 100) / 100;
+        }
+      }
+
+      updatedCustomer = enrichCustomer(
+        db.updateCustomer(customerId, updates),
+        db.getSurgeEnabled()
+      );
+    }
+  }
+
+  return res.json({
+    verified: true,
+    message: "Payment verified successfully.",
+    order_id: razorpay_order_id,
+    payment_id: razorpay_payment_id,
+    ...(updatedCustomer ? { customer: updatedCustomer } : {})
+  });
+});
+
+// POST /api/customers/:id/submit - Mark customer record as Submitted
+app.post("/api/customers/:id/submit", (req, res) => {
+  const customer = db.getCustomerById(req.params.id);
+  if (!customer) {
+    return res.status(404).json({ error: "Customer not found." });
+  }
+
+  if (!customer.paymentLinkUrl) {
+    return res.status(400).json({
+      error: "Please generate a payment link before submitting."
+    });
+  }
+
+  try {
+    const updated = db.updateCustomer(customer.id, {
+      status: "Submitted",
+      submittedAt: new Date().toISOString()
+    });
+    return res.json({ customer: enrichCustomer(updated, db.getSurgeEnabled()) });
+  } catch {
+    return res.status(500).json({ error: "Failed to submit customer record." });
+  }
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Backend server running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = { app };

@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Environment variables (never commit real API keys)
+.env
+backend/.env
+frontend/.env
+
+# Local runtime database file (auto-created with seed data on startup)
+backend/data/
+
+# Build outputs
+frontend/dist/
