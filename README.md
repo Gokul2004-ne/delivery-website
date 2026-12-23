@@ -114,3 +114,21 @@ All geocoding and road-distance calls live in `backend/services/distanceService.
 - `GET /api/customers/:id/delivery-fee` — Return fare breakdown (`distanceKm`, `baseFee`, `extraDistanceCharge`, `total`)
 - `POST /api/customers/:id/generate-link` — Body `{ productAmount }`. Recalculates delivery charge on the backend and creates a Razorpay Test Mode payment link for `productAmount + deliveryCharge` with `notes` (`product_amount`, `delivery_charge`, `distance_km`)
 - `POST /api/customers/:id/submit` — Mark the customer record as `Submitted`
+- `GET /api/config` — Public Razorpay Key ID only (fallback for frontend checkout)
+- `POST /api/create-order` — Create a Razorpay Standard Checkout order (`amount >= 100` paise)
+- `POST /api/verify-payment` — Verify Razorpay HMAC-SHA256 payment signature
+
+## Deploy on Hostinger (Web App Hosting)
+
+1. Push your latest code to GitHub (`https://github.com/Gokul2004-ne/delivery-website.git`).
+2. In **Hostinger hPanel** → **Websites** → **Add Website** → **Web App** → **Import Git repository** and connect your GitHub repo (`main` branch).
+3. Use these settings:
+   - **Node version**: `20.x` (or `18.x` / `22.x`)
+   - **Build command**: `npm run build`
+   - **Start command**: `npm start`
+4. Add these **Environment Variables** in hPanel:
+   - `RAZORPAY_KEY_ID` (`rzp_test_...` or `rzp_live_...`)
+   - `RAZORPAY_KEY_SECRET`
+   - `VITE_RAZORPAY_KEY_ID` (same public key ID as `RAZORPAY_KEY_ID`)
+   - `NOMINATIM_USER_AGENT` (e.g. `DeliveryDashboardApp/1.0 (your-email@example.com)`)
+5. Click **Deploy**. Express serves both the built React frontend (`frontend/dist`) and `/api/*` from the same domain.

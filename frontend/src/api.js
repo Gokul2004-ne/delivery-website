@@ -93,3 +93,7 @@ export function verifyPayment(payload) {
     body: JSON.stringify(payload)
   });
 }
+
+export function fetchPublicConfig() {
+  return request("/config");
+}

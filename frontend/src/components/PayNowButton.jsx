@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { createOrder, verifyPayment } from "../api";
+import { createOrder, fetchPublicConfig, verifyPayment } from "../api";
 
 /**
  * Reusable Razorpay Standard Web Checkout button.
@@ -26,9 +26,17 @@ export default function PayNowButton({
       return;
     }
 
-    const razorpayKeyId = import.meta.env.VITE_RAZORPAY_KEY_ID;
+    let razorpayKeyId = import.meta.env.VITE_RAZORPAY_KEY_ID;
     if (!razorpayKeyId) {
-      onError?.("VITE_RAZORPAY_KEY_ID is missing in frontend/.env.");
+      try {
+        const config = await fetchPublicConfig();
+        razorpayKeyId = config?.razorpayKeyId || "";
+      } catch {
+        razorpayKeyId = "";
+      }
+    }
+    if (!razorpayKeyId) {
+      onError?.("Razorpay Key ID is missing. Set VITE_RAZORPAY_KEY_ID (or RAZORPAY_KEY_ID on the server).");
       return;
     }
 

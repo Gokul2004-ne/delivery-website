@@ -1,3 +1,4 @@
+const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const express = require("express");
@@ -20,7 +21,7 @@ dotenv.config({ path: path.join(__dirname, ".env") });
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Allow requests from the React (Vite) dev server
+// Allow cross-origin requests from FRONTEND_URL or local Vite dev server
 app.use(
   cors({
     origin: process.env.FRONTEND_URL || "http://localhost:5173"
@@ -141,6 +142,14 @@ function getRazorpayClient() {
 // Health check
 app.get("/api/health", (req, res) => {
   res.json({ ok: true });
+});
+
+// GET /api/config - Expose ONLY the public Razorpay Key ID (never KEY_SECRET)
+app.get("/api/config", (req, res) => {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const publicKeyId =
+    keyId && !keyId.includes("your_key_id") ? keyId : null;
+  res.json({ razorpayKeyId: publicKeyId });
 });
 
 // GET /api/geocode?q=... - Address autocomplete suggestions via Nominatim
@@ -652,6 +661,18 @@ app.post("/api/customers/:id/submit", (req, res) => {
     return res.status(500).json({ error: "Failed to submit customer record." });
   }
 });
+
+// Serve the built React (Vite) frontend in production (single-server hosting like Hostinger)
+const frontendDist = path.join(__dirname, "../frontend/dist");
+if (fs.existsSync(frontendDist)) {
+  app.use(express.static(frontendDist));
+  app.get("*", (req, res, next) => {
+    if (req.path.startsWith("/api/")) {
+      return next();
+    }
+    return res.sendFile(path.join(frontendDist, "index.html"));
+  });
+}
 
 if (require.main === module) {
   app.listen(PORT, () => {
