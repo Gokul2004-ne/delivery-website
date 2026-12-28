@@ -62,7 +62,7 @@ export default function PayNowButton({
         key: razorpayKeyId,
         amount: order.amount,
         currency: order.currency,
-        name: "Delivery Dashboard",
+        name: "Meghana Pharmacy",
         description,
         order_id: order.order_id,
         prefill: customer
