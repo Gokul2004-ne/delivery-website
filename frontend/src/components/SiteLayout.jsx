@@ -46,6 +46,17 @@ export default function SiteLayout({ currentPath, onNavigate, children }) {
               Home
             </a>
             <a
+              href="/products"
+              onClick={(e) => handleLinkClick(e, "/products")}
+              className={`rounded-lg px-3 py-1.5 transition ${
+                currentPath === "/products"
+                  ? "bg-slate-100 text-slate-900"
+                  : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+              }`}
+            >
+              Products
+            </a>
+            <a
               href="/shipping-policy"
               onClick={(e) => handleLinkClick(e, "/shipping-policy")}
               className={`rounded-lg px-3 py-1.5 transition ${

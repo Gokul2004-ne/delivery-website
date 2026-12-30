@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import SiteLayout from "./components/SiteLayout";
 import HomePage from "./pages/HomePage";
+import ProductsPage from "./pages/ProductsPage";
 import DashboardPage from "./pages/DashboardPage";
 import {
   ContactPage,
@@ -39,6 +40,9 @@ export default function App() {
 
   let content;
   switch (currentPath) {
+    case "/products":
+      content = <ProductsPage onNavigate={navigate} />;
+      break;
     case "/dashboard":
       content = <DashboardPage />;
       break;

@@ -1,5 +1,7 @@
 import React from "react";
 import { BUSINESS_INFO } from "../config/businessInfo";
+import { PRODUCTS } from "../config/products";
+import ProductCard from "../components/ProductCard";
 
 export default function HomePage({ onNavigate }) {
   const { deliveryPricing } = BUSINESS_INFO;
@@ -28,11 +30,11 @@ export default function HomePage({ onNavigate }) {
 
         <div className="mt-6 flex flex-wrap gap-3">
           <a
-            href="/contact"
-            onClick={(e) => go(e, "/contact")}
+            href="/products"
+            onClick={(e) => go(e, "/products")}
             className="rounded-xl bg-emerald-600 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
           >
-            Contact Store
+            Browse Inventory ({PRODUCTS.length})
           </a>
           <a
             href="/shipping-policy"
@@ -42,12 +44,49 @@ export default function HomePage({ onNavigate }) {
             View Delivery Charges
           </a>
           <a
+            href="/contact"
+            onClick={(e) => go(e, "/contact")}
+            className="rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+          >
+            Contact Store
+          </a>
+          <a
             href="/dashboard"
             onClick={(e) => go(e, "/dashboard")}
             className="rounded-xl bg-indigo-50 px-5 py-3 text-sm font-semibold text-indigo-700 transition hover:bg-indigo-100"
           >
             Staff Delivery Dashboard
           </a>
+        </div>
+      </section>
+
+      {/* Medicine & Medical Supply Inventory */}
+      <section className="mt-8">
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900">Medicine Inventory</h2>
+            <p className="mt-0.5 text-sm text-slate-600">
+              Available wound-care kits, topical gels, supplements, and Rx injections.
+              Prescription items require valid prescription verification before dispatch.
+            </p>
+          </div>
+          <a
+            href="/products"
+            onClick={(e) => go(e, "/products")}
+            className="text-sm font-semibold text-indigo-600 hover:underline"
+          >
+            Filter &amp; search inventory &rarr;
+          </a>
+        </div>
+
+        <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+          {PRODUCTS.map((product) => (
+            <ProductCard
+              key={product.id}
+              product={product}
+              onNavigate={onNavigate}
+            />
+          ))}
         </div>
       </section>
 
