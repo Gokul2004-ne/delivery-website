@@ -160,8 +160,16 @@ function validateCustomerInput(body) {
  */
 function enrichCustomer(customer, surgeEnabled) {
   const feeBreakdown = calculateDeliveryFee(customer.distanceKm, surgeEnabled);
+  const paymentStatus =
+    customer.paymentStatus ||
+    (customer.paymentId
+      ? "Paid"
+      : customer.paymentLinkId || customer.orderId
+      ? "Pending"
+      : "Not Paid");
   return {
     ...customer,
+    paymentStatus,
     feeBreakdown,
     deliveryCharge: feeBreakdown && !feeBreakdown.outOfRange ? feeBreakdown.total : null,
     outOfRange: Boolean(feeBreakdown?.outOfRange)
@@ -248,6 +256,110 @@ function getRazorpayClient() {
     key_id: keyId,
     key_secret: keySecret
   });
+}
+
+/**
+ * Checks Razorpay directly for a customer's Payment Link and/or Order status
+ * and persists the verified status in db.json (works even without webhooks).
+ */
+async function syncCustomerPaymentFromRazorpay(customer) {
+  if (!customer) return { customer: null, changed: false, skipped: true };
+  if (customer.paymentStatus === "Paid") {
+    return { customer, changed: false, skipped: true };
+  }
+  if (!customer.paymentLinkId && !customer.orderId) {
+    return { customer, changed: false, skipped: true };
+  }
+
+  const razorpay = getRazorpayClient();
+  const checkedAt = new Date().toISOString();
+  let updates = null;
+
+  // 1) Check Standard Checkout Order payments first if an orderId exists
+  if (customer.orderId) {
+    const paymentsRes = await razorpay.orders.fetchPayments(customer.orderId);
+    const items = Array.isArray(paymentsRes?.items) ? paymentsRes.items : [];
+    const captured = items.find((p) => p.status === "captured");
+    const authorized = items.find((p) => p.status === "authorized");
+    const failed = items.find((p) => p.status === "failed");
+
+    if (captured) {
+      updates = {
+        paymentStatus: "Paid",
+        paymentId: captured.id,
+        paidAt: captured.created_at
+          ? new Date(captured.created_at * 1000).toISOString()
+          : checkedAt,
+        ...(captured.amount
+          ? { totalAmount: Math.round(Number(captured.amount)) / 100 }
+          : {}),
+        paymentCheckedAt: checkedAt
+      };
+    } else if (authorized) {
+      updates = {
+        paymentStatus: "Processing",
+        paymentId: authorized.id,
+        paymentCheckedAt: checkedAt
+      };
+    } else if (failed && !customer.paymentLinkId) {
+      updates = {
+        paymentStatus: "Failed",
+        paymentCheckedAt: checkedAt
+      };
+    }
+  }
+
+  // 2) Check Razorpay Payment Link status if not yet marked Paid
+  if ((!updates || updates.paymentStatus !== "Paid") && customer.paymentLinkId) {
+    const pl = await razorpay.paymentLink.fetch(customer.paymentLinkId);
+    const payments = Array.isArray(pl?.payments) ? pl.payments : [];
+    const capturedLinkPayment =
+      payments.find((p) => p.status === "captured") || payments[0] || null;
+    const paidTimestamp = capturedLinkPayment?.created_at
+      ? new Date(capturedLinkPayment.created_at * 1000).toISOString()
+      : pl?.updated_at
+      ? new Date(pl.updated_at * 1000).toISOString()
+      : checkedAt;
+
+    if (pl?.status === "paid") {
+      updates = {
+        paymentStatus: "Paid",
+        ...(capturedLinkPayment?.payment_id
+          ? { paymentId: capturedLinkPayment.payment_id }
+          : {}),
+        paidAt: customer.paidAt || paidTimestamp,
+        ...(pl.amount_paid
+          ? { totalAmount: Math.round(Number(pl.amount_paid)) / 100 }
+          : {}),
+        paymentCheckedAt: checkedAt
+      };
+    } else if (pl?.status === "partially_paid") {
+      updates = {
+        paymentStatus: "Partially Paid",
+        ...(capturedLinkPayment?.payment_id
+          ? { paymentId: capturedLinkPayment.payment_id }
+          : {}),
+        paymentCheckedAt: checkedAt
+      };
+    } else if (pl?.status === "expired") {
+      updates = { paymentStatus: "Expired", paymentCheckedAt: checkedAt };
+    } else if (pl?.status === "cancelled") {
+      updates = { paymentStatus: "Cancelled", paymentCheckedAt: checkedAt };
+    } else if (!updates) {
+      updates = { paymentStatus: "Pending", paymentCheckedAt: checkedAt };
+    }
+  }
+
+  if (!updates) {
+    return { customer, changed: false, skipped: false };
+  }
+
+  const changed =
+    updates.paymentStatus !== customer.paymentStatus ||
+    (Boolean(updates.paymentId) && updates.paymentId !== customer.paymentId);
+
+  const saved = db.updateCustomer(customer.id, updates);
+  return { customer: saved, changed, skipped: false };
 }
 
 /**
@@ -580,7 +692,72 @@ app.get("/api/customers/:id/delivery-fee", async (req, res) => {
   }
 });
 
-// POST /api/customers/:id/generate-link - Create a Razorpay Test Mode Payment Link
+// POST /api/customers/sync-payments - Check Razorpay for all unpaid links/orders
+app.post("/api/customers/sync-payments", async (req, res) => {
+  try {
+    const surgeEnabled = db.getSurgeEnabled();
+    const allCustomers = db.getAllCustomers();
+    let updatedCount = 0;
+    const errors = [];
+
+    for (const customer of allCustomers) {
+      if (customer.paymentStatus === "Paid") continue;
+      if (!customer.paymentLinkId && !customer.orderId) continue;
+      try {
+        const result = await syncCustomerPaymentFromRazorpay(customer);
+        if (result.changed) updatedCount += 1;
+      } catch (err) {
+        errors.push({
+          customerId: customer.id,
+          error: err?.error?.description || err?.message || "Failed to check payment status."
+        });
+      }
+    }
+
+    const refreshed = db.getAllCustomers().map((c) => enrichCustomer(c, surgeEnabled));
+    return res.json({
+      customers: refreshed,
+      updatedCount,
+      errors
+    });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    return res.status(status).json({
+      error: err?.error?.description || err?.message || "Failed to sync payment statuses."
+    });
+  }
+});
+
+// POST /api/customers/:id/check-payment - Check Razorpay status for a single customer
+app.post("/api/customers/:id/check-payment", async (req, res) => {
+  const existing = db.getCustomerById(req.params.id);
+  if (!existing) {
+    return res.status(404).json({ error: "Customer not found." });
+  }
+
+  if (!existing.paymentLinkId && !existing.orderId && existing.paymentStatus !== "Paid") {
+    return res.status(400).json({
+      error: "No payment link or order has been created for this customer yet."
+    });
+  }
+
+  try {
+    const result = await syncCustomerPaymentFromRazorpay(existing);
+    const enriched = enrichCustomer(result.customer || existing, db.getSurgeEnabled());
+    return res.json({
+      customer: enriched,
+      paymentStatus: enriched.paymentStatus,
+      changed: result.changed
+    });
+  } catch (err) {
+    const status = err.statusCode || err.status || 500;
+    return res.status(status).json({
+      error: err?.error?.description || err?.message || "Failed to check payment status with Razorpay."
+    });
+  }
+});
+
+// POST /api/customers/:id/generate-link - Create a Razorpay Payment Link
 app.post("/api/customers/:id/generate-link", async (req, res) => {
   const store = db.getStore();
   if (!store) {
@@ -590,6 +767,11 @@ app.post("/api/customers/:id/generate-link", async (req, res) => {
   let customer = db.getCustomerById(req.params.id);
   if (!customer) {
     return res.status(404).json({ error: "Customer not found." });
+  }
+  if (customer.paymentStatus === "Paid" && !req.body?.forceNew) {
+    return res.status(409).json({
+      error: "Payment is already completed for this customer."
+    });
   }
 
   const rawProductAmount = Number(req.body?.productAmount);
@@ -678,6 +860,10 @@ app.post("/api/customers/:id/generate-link", async (req, res) => {
       totalAmount: total,
       paymentLinkId: paymentLink.id,
       paymentLinkUrl: paymentLink.short_url,
+      orderId: null,
+      paymentId: null,
+      paymentStatus: "Pending",
+      paidAt: null,
       status: "Link Generated"
     });
 
@@ -743,13 +929,46 @@ app.post("/api/create-order", async (req, res) => {
       ? req.body.receipt.trim().slice(0, 40)
       : `rcpt_${Date.now()}`;
 
+  const customerId =
+    typeof req.body?.customerId === "string" && req.body.customerId.trim()
+      ? req.body.customerId.trim()
+      : null;
+  let customerRecord = null;
+  if (customerId) {
+    customerRecord = db.getCustomerById(customerId);
+    if (customerRecord && customerRecord.paymentStatus === "Paid" && !req.body?.forceNew) {
+      return res.status(409).json({
+        error: "Payment is already completed for this customer."
+      });
+    }
+  }
+
   try {
     const razorpay = getRazorpayClient();
     const order = await razorpay.orders.create({
       amount: rawAmount,
       currency,
-      receipt: rawReceipt
+      receipt: rawReceipt,
+      ...(customerRecord ? { notes: { customer_id: customerRecord.id } } : {})
     });
+
+    // Save orderId right away so webhook/status sync works even if the tab closes during UPI redirect
+    if (customerRecord) {
+      const updates = {
+        orderId: order.id,
+        paymentStatus: "Pending",
+        totalAmount: Math.round(Number(order.amount)) / 100
+      };
+      const parsedProduct = Number(req.body?.productAmount);
+      if (Number.isFinite(parsedProduct) && parsedProduct > 0) {
+        updates.productAmount = Math.round(parsedProduct * 100) / 100;
+        const fee = calculateDeliveryFee(customerRecord.distanceKm, db.getSurgeEnabled());
+        if (fee && !fee.outOfRange) {
+          updates.billedDeliveryCharge = fee.total;
+        }
+      }
+      db.updateCustomer(customerRecord.id, updates);
+    }
 
     return res.json({
       order_id: order.id,
@@ -820,7 +1039,7 @@ app.post("/api/verify-payment", (req, res) => {
         orderId: razorpay_order_id,
         paymentId: razorpay_payment_id,
         paymentStatus: "Paid",
-        paidAt: new Date().toISOString()
+        paidAt: existing.paidAt || new Date().toISOString()
       };
 
       const parsedProduct = Number(productAmount);
@@ -1069,7 +1288,7 @@ app.post("/api/webhooks/razorpay", async (req, res) => {
   if (matched) {
     updatedCustomer = db.updateCustomer(matched.id, {
       paymentStatus: "Paid",
-      paidAt: new Date().toISOString(),
+      paidAt: matched.paidAt || new Date().toISOString(),
       ...(paymentId ? { paymentId } : {}),
       ...(orderId ? { orderId } : {}),
       ...(paymentLinkId ? { paymentLinkId } : {})

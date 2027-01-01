@@ -76,6 +76,18 @@ export function submitCustomer(id) {
   });
 }
 
+export function checkCustomerPayment(id) {
+  return request(`/customers/${id}/check-payment`, {
+    method: "POST"
+  });
+}
+
+export function syncAllCustomerPayments() {
+  return request("/customers/sync-payments", {
+    method: "POST"
+  });
+}
+
 export function searchAddresses(query) {
   return request(`/geocode?q=${encodeURIComponent(query)}`);
 }
@@ -84,13 +96,22 @@ export function reverseGeocodeCoords(lat, lng) {
   return request(`/reverse-geocode?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`);
 }
 
-export function createOrder({ amount, currency = "INR", receipt, redeemCode }) {
+export function createOrder({
+  amount,
+  currency = "INR",
+  receipt,
+  customerId,
+  productAmount,
+  redeemCode
+}) {
   return request("/create-order", {
     method: "POST",
     body: JSON.stringify({
       amount,
       currency,
       receipt,
+      ...(customerId ? { customerId } : {}),
+      ...(productAmount !== undefined ? { productAmount } : {}),
       ...(redeemCode ? { redeemCode } : {})
     })
   });

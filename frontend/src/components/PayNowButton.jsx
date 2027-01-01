@@ -57,6 +57,8 @@ export default function PayNowButton({
         amount: amountInPaise,
         currency,
         receipt: receipt || `rcpt_${Date.now()}`,
+        customerId: customer?.id,
+        productAmount,
         redeemCode
       });
 

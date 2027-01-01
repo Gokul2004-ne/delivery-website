@@ -176,7 +176,28 @@ export default function GenerateLinkModal({
           )}
         </div>
 
-        {isLoadingFee ? (
+        {customer.paymentStatus === "Paid" ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
+              <p className="font-bold">✓ Payment Completed</p>
+              {customer.totalAmount !== null && customer.totalAmount !== undefined && (
+                <p className="mt-1">Amount Paid: ₹{customer.totalAmount}</p>
+              )}
+              {customer.paymentId && (
+                <p className="mt-1 text-xs text-emerald-800">Payment ID: {customer.paymentId}</p>
+              )}
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : isLoadingFee ? (
           <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 py-8">
             <div className="h-6 w-6 animate-spin rounded-full border-4 border-slate-200 border-t-indigo-600" />
             <p className="mt-2 text-xs font-medium text-slate-600">

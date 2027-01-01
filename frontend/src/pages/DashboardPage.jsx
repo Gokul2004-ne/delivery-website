@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  checkCustomerPayment,
   createCustomer,
   deleteCustomer,
   fetchCustomers,
@@ -7,6 +8,7 @@ import {
   generatePaymentLink,
   saveStoreSettings,
   submitCustomer,
+  syncAllCustomerPayments,
   updateCustomer
 } from "../api";
 import StoreAddressCard from "../components/StoreAddressCard";
@@ -37,6 +39,9 @@ export default function DashboardPage() {
   const [isGenerating, setIsGenerating] = useState(false);
 
   const [submittingId, setSubmittingId] = useState(null);
+  const [checkingId, setCheckingId] = useState(null);
+  const [isSyncingPayments, setIsSyncingPayments] = useState(false);
+  const syncInFlightRef = useRef(false);
 
   function showToast(message) {
     setToast(message);
@@ -44,6 +49,43 @@ export default function DashboardPage() {
       setToast((current) => (current === message ? "" : current));
     }, 3000);
   }
+
+  function hasPendingPaymentItems(list) {
+    return (list || []).some((c) => {
+      const status =
+        c.paymentStatus ||
+        (c.paymentId ? "Paid" : c.paymentLinkId || c.orderId ? "Pending" : "Not Paid");
+      return status !== "Paid" && (Boolean(c.paymentLinkId) || Boolean(c.orderId));
+    });
+  }
+
+  const syncPayments = useCallback(async ({ silent = false } = {}) => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    setIsSyncingPayments(true);
+    try {
+      const data = await syncAllCustomerPayments();
+      if (Array.isArray(data.customers)) {
+        setCustomers(data.customers);
+      }
+      if (data.updatedCount > 0) {
+        showToast(
+          `Payment status updated for ${data.updatedCount} customer${
+            data.updatedCount === 1 ? "" : "s"
+          }!`
+        );
+      } else if (!silent) {
+        showToast("Payment statuses checked with Razorpay.");
+      }
+    } catch (err) {
+      if (!silent) {
+        setApiError(err.message || "Failed to refresh payment statuses.");
+      }
+    } finally {
+      syncInFlightRef.current = false;
+      setIsSyncingPayments(false);
+    }
+  }, []);
 
   async function loadDashboard() {
     setIsLoading(true);
@@ -53,9 +95,14 @@ export default function DashboardPage() {
         fetchStore(),
         fetchCustomers()
       ]);
+      const loadedCustomers = customersRes.customers || [];
       setStore(storeRes.store || null);
       setSurgeEnabled(Boolean(storeRes.surgeEnabled));
-      setCustomers(customersRes.customers || []);
+      setCustomers(loadedCustomers);
+
+      if (hasPendingPaymentItems(loadedCustomers)) {
+        syncPayments({ silent: true });
+      }
     } catch (err) {
       setApiError(err.message || "Failed to load dashboard data from the server.");
     } finally {
@@ -66,6 +113,28 @@ export default function DashboardPage() {
   useEffect(() => {
     loadDashboard();
   }, []);
+
+  // Re-check pending payments automatically when returning to this tab or every 15s
+  const hasPendingPayments = hasPendingPaymentItems(customers);
+  useEffect(() => {
+    if (!hasPendingPayments) return undefined;
+
+    function handleReturnToTab() {
+      if (document.visibilityState === "visible") {
+        syncPayments({ silent: true });
+      }
+    }
+
+    window.addEventListener("focus", handleReturnToTab);
+    document.addEventListener("visibilitychange", handleReturnToTab);
+    const intervalId = setInterval(handleReturnToTab, 15000);
+
+    return () => {
+      window.removeEventListener("focus", handleReturnToTab);
+      document.removeEventListener("visibilitychange", handleReturnToTab);
+      clearInterval(intervalId);
+    };
+  }, [hasPendingPayments, syncPayments]);
 
   async function handleSaveStoreAddress(storePayload) {
     setIsSavingStore(true);
@@ -178,6 +247,26 @@ export default function DashboardPage() {
     showToast(`Payment verified (${verification.payment_id})!`);
   }
 
+  async function handleCheckPayment(customer) {
+    setCheckingId(customer.id);
+    setApiError("");
+    try {
+      const data = await checkCustomerPayment(customer.id);
+      setCustomers((prev) =>
+        prev.map((item) => (item.id === customer.id ? data.customer : item))
+      );
+      if (data.paymentStatus === "Paid") {
+        showToast(`${customer.name}: Payment Done!`);
+      } else {
+        showToast(`${customer.name}: Payment status is ${data.paymentStatus}.`);
+      }
+    } catch (err) {
+      setApiError(err.message || "Failed to check payment status with Razorpay.");
+    } finally {
+      setCheckingId(null);
+    }
+  }
+
   async function handleSubmitCustomer(customer) {
     setSubmittingId(customer.id);
     setApiError("");
@@ -265,10 +354,14 @@ export default function DashboardPage() {
               customers={customers}
               hasStore={Boolean(store)}
               submittingId={submittingId}
+              checkingId={checkingId}
+              isSyncingPayments={isSyncingPayments}
               onEdit={handleOpenEdit}
               onDelete={(customer) => setDeletingCustomer(customer)}
               onGenerate={(customer) => setGeneratingCustomer(customer)}
               onSubmitCustomer={handleSubmitCustomer}
+              onCheckPayment={handleCheckPayment}
+              onSyncAllPayments={() => syncPayments({ silent: false })}
               onCopyLink={showToast}
             />
           </>

@@ -26,6 +26,10 @@ const INITIAL_DB = {
       totalAmount: null,
       paymentLinkId: null,
       paymentLinkUrl: null,
+      orderId: null,
+      paymentId: null,
+      paymentStatus: "Not Paid",
+      paidAt: null,
       status: "Pending",
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
@@ -136,6 +140,10 @@ function createCustomer({
     totalAmount: null,
     paymentLinkId: null,
     paymentLinkUrl: null,
+    orderId: null,
+    paymentId: null,
+    paymentStatus: "Not Paid",
+    paidAt: null,
     status: "Pending",
     createdAt: now,
     updatedAt: now
