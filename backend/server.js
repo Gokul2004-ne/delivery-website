@@ -27,7 +27,118 @@ app.use(
     origin: process.env.FRONTEND_URL || "http://localhost:5173"
   })
 );
-app.use(express.json());
+// Capture raw request body for exact byte-for-byte HMAC webhook verification
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
+    }
+  })
+);
+
+// Strict allowlist for outgoing MedRep360 payment callback URLs (prevents SSRF)
+const ALLOWED_MEDREP_CALLBACK_URLS = new Set([
+  "https://medrep360-769465653797.asia-south1.run.app/api/webhooks/delivery-payment",
+  "https://dev---medrep360-z2tynjctqa-el.a.run.app/api/webhooks/delivery-payment"
+]);
+
+function getAllowedMedrepCallbackUrl(candidate) {
+  const url =
+    typeof candidate === "string" && candidate.trim()
+      ? candidate.trim()
+      : (process.env.MEDREP_PAYMENT_CALLBACK_URL || "").trim();
+
+  if (!url || !ALLOWED_MEDREP_CALLBACK_URLS.has(url)) {
+    return null;
+  }
+  return url;
+}
+
+/**
+ * Constant-time string comparison helper for secrets, API keys, and HMAC signatures.
+ */
+function timingSafeEqualString(expected, actual) {
+  if (typeof expected !== "string" || typeof actual !== "string") return false;
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const actualBuf = Buffer.from(actual, "utf8");
+  return (
+    expectedBuf.length === actualBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, actualBuf)
+  );
+}
+
+/**
+ * Middleware protecting server-to-server MedRep endpoints with X-Medrep-Api-Key.
+ * Fails closed: returns 503 if MEDREP_API_KEY is unset, 401 if missing/invalid.
+ */
+function requireMedrepApiKey(req, res, next) {
+  const expectedKey = (process.env.MEDREP_API_KEY || "").trim();
+  if (!expectedKey) {
+    return res.status(503).json({
+      error: "MEDREP_API_KEY is not configured on the server."
+    });
+  }
+
+  const providedKey = (req.get("X-Medrep-Api-Key") || "").trim();
+  if (!providedKey || !timingSafeEqualString(expectedKey, providedKey)) {
+    return res.status(401).json({
+      error: "Unauthorized: invalid or missing X-Medrep-Api-Key header."
+    });
+  }
+
+  return next();
+}
+
+/**
+ * Sends a signed payment confirmation callback to MedRep360.
+ * Refuses to send if MEDREP_WEBHOOK_SECRET is unset or callback URL is not allowlisted.
+ */
+async function notifyMedrepPaymentPaid(payload, callbackUrlOverride) {
+  const webhookSecret = (process.env.MEDREP_WEBHOOK_SECRET || "").trim();
+  if (!webhookSecret) {
+    console.error("[notifyMedrepPaymentPaid] Refusing to send: MEDREP_WEBHOOK_SECRET is unset.");
+    return { ok: false, error: "MEDREP_WEBHOOK_SECRET is not configured." };
+  }
+
+  const targetUrl = getAllowedMedrepCallbackUrl(callbackUrlOverride);
+  if (!targetUrl) {
+    console.error(
+      "[notifyMedrepPaymentPaid] Refusing to send: callback URL is missing or not allowlisted."
+    );
+    return { ok: false, error: "Callback URL is not allowlisted." };
+  }
+
+  // Serialize once and sign the exact raw bytes sent on the wire
+  const rawPayload = JSON.stringify(payload);
+  const signature = crypto
+    .createHmac("sha256", webhookSecret)
+    .update(rawPayload)
+    .digest("hex");
+
+  try {
+    const response = await fetch(targetUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Medrep-Webhook-Signature": signature
+      },
+      body: rawPayload
+    });
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      console.error(
+        `[notifyMedrepPaymentPaid] Callback failed (${response.status}): ${text.slice(0, 200)}`
+      );
+      return { ok: false, status: response.status, error: "Callback endpoint rejected request." };
+    }
+
+    return { ok: true, status: response.status, url: targetUrl };
+  } catch (err) {
+    console.error(`[notifyMedrepPaymentPaid] Network error: ${err.message}`);
+    return { ok: false, error: err.message };
+  }
+}
 
 /**
  * Validates customer name, 10-digit phone number, and address.
@@ -766,6 +877,230 @@ app.post("/api/customers/:id/submit", (req, res) => {
   }
 });
 
+// POST /api/medrep/auto-payment-link - Protected endpoint for MedRep360 auto payment links
+app.post("/api/medrep/auto-payment-link", requireMedrepApiKey, async (req, res) => {
+  const store = db.getStore();
+  if (!store) {
+    return res.status(400).json({ error: "Please set your store address first." });
+  }
+
+  const name =
+    typeof (req.body?.name ?? req.body?.customerName) === "string"
+      ? String(req.body?.name ?? req.body?.customerName).trim()
+      : "";
+  const rawPhone = String(req.body?.phone ?? req.body?.customerPhone ?? "").replace(/\D/g, "");
+  const phone = rawPhone.length > 10 ? rawPhone.slice(-10) : rawPhone;
+  const address =
+    typeof (req.body?.address ?? req.body?.customerAddress) === "string"
+      ? String(req.body?.address ?? req.body?.customerAddress).trim()
+      : "";
+  const rawProductAmount = Number(req.body?.productAmount ?? req.body?.product_amount);
+  const refCode =
+    typeof (req.body?.refCode ?? req.body?.ref_code ?? req.body?.reference_id) === "string"
+      ? String(req.body?.refCode ?? req.body?.ref_code ?? req.body?.reference_id).trim()
+      : null;
+
+  if (!name) return res.status(400).json({ error: "Customer name is required." });
+  if (!/^\d{10}$/.test(phone)) {
+    return res.status(400).json({ error: "Phone number must be 10 digits." });
+  }
+  if (!address) return res.status(400).json({ error: "Delivery address is required." });
+  if (!Number.isFinite(rawProductAmount) || rawProductAmount <= 0) {
+    return res.status(400).json({
+      error: "A valid numeric productAmount greater than ₹0 is required."
+    });
+  }
+
+  const requestedCallbackUrl =
+    req.body?.medrepCallbackUrl ?? req.body?.callbackUrl ?? undefined;
+  let validatedCallbackUrl = null;
+  if (requestedCallbackUrl !== undefined && String(requestedCallbackUrl).trim() !== "") {
+    validatedCallbackUrl = getAllowedMedrepCallbackUrl(String(requestedCallbackUrl));
+    if (!validatedCallbackUrl) {
+      return res.status(400).json({
+        error: "medrepCallbackUrl is not in the allowed MedRep360 callback list."
+      });
+    }
+  }
+
+  try {
+    const explicit = parseExplicitCoords(req.body, address);
+    const geo = explicit || (await geocodeAddress(address, store));
+    const distanceKm = await getRoadDistanceKm(
+      { lat: store.lat, lng: store.lng },
+      { lat: geo.lat, lng: geo.lng }
+    );
+
+    const surge =
+      typeof req.body?.surge === "boolean" ? req.body.surge : db.getSurgeEnabled();
+    const breakdown = calculateDeliveryFee(distanceKm, surge);
+    if (!breakdown) {
+      return res.status(400).json({ error: "Could not calculate delivery charge." });
+    }
+    if (breakdown.outOfRange) {
+      return res.status(400).json({ error: "Out of delivery range", breakdown });
+    }
+
+    const productAmount = Math.round(rawProductAmount * 100) / 100;
+    const deliveryCharge = breakdown.total;
+    const total = Math.round((productAmount + deliveryCharge) * 100) / 100;
+    const amountInPaise = Math.round(total * 100);
+
+    const customer = db.createCustomer({
+      name,
+      phone,
+      address,
+      resolvedAddress: geo.displayName,
+      lat: geo.lat,
+      lng: geo.lng,
+      distanceKm
+    });
+
+    const razorpay = getRazorpayClient();
+    const paymentLink = await razorpay.paymentLink.create({
+      amount: amountInPaise,
+      currency: "INR",
+      description: `Order for ${name}: Product ₹${productAmount} + Delivery ₹${deliveryCharge}`,
+      customer: {
+        name,
+        contact: `+91${phone}`
+      },
+      notes: {
+        customer_id: customer.id,
+        product_amount: String(productAmount),
+        delivery_charge: String(deliveryCharge),
+        distance_km: String(breakdown.distanceKm),
+        ...(refCode ? { ref_code: refCode } : {})
+      },
+      notify: {
+        sms: false,
+        email: false
+      }
+    });
+
+    const updated = db.updateCustomer(customer.id, {
+      productAmount,
+      deliveryCharge,
+      billedDeliveryCharge: deliveryCharge,
+      totalAmount: total,
+      paymentLinkId: paymentLink.id,
+      paymentLinkUrl: paymentLink.short_url,
+      status: "Link Generated",
+      ...(refCode ? { refCode } : {}),
+      ...(validatedCallbackUrl ? { medrepCallbackUrl: validatedCallbackUrl } : {})
+    });
+
+    return res.status(201).json({
+      ok: true,
+      customer: enrichCustomer(updated, surge),
+      paymentLink: {
+        id: paymentLink.id,
+        short_url: paymentLink.short_url
+      },
+      breakdown,
+      totals: {
+        productAmount,
+        deliveryCharge,
+        total
+      }
+    });
+  } catch (err) {
+    const status = err.statusCode || err.status || 500;
+    const message =
+      err?.error?.description ||
+      err?.message ||
+      "Failed to create auto payment link.";
+    return res.status(status).json({ error: message });
+  }
+});
+
+// POST /api/webhooks/razorpay - Fail-closed Razorpay webhook verified against raw body bytes
+app.post("/api/webhooks/razorpay", async (req, res) => {
+  const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim();
+  if (!webhookSecret) {
+    return res.status(503).json({
+      error: "RAZORPAY_WEBHOOK_SECRET is not configured on the server."
+    });
+  }
+
+  const receivedSignature = (req.get("x-razorpay-signature") || "").trim();
+  if (!receivedSignature || !req.rawBody || !Buffer.isBuffer(req.rawBody)) {
+    return res.status(401).json({
+      error: "Missing webhook signature or raw request body."
+    });
+  }
+
+  const expectedSignature = crypto
+    .createHmac("sha256", webhookSecret)
+    .update(req.rawBody)
+    .digest("hex");
+
+  if (!timingSafeEqualString(expectedSignature, receivedSignature)) {
+    return res.status(401).json({ error: "Invalid webhook signature." });
+  }
+
+  const event = req.body?.event || "";
+  if (event !== "payment_link.paid" && event !== "payment.captured") {
+    return res.json({ ok: true, ignored: true, event });
+  }
+
+  const paymentLinkEntity = req.body?.payload?.payment_link?.entity || null;
+  const paymentEntity = req.body?.payload?.payment?.entity || null;
+  const notes = {
+    ...(paymentLinkEntity?.notes || {}),
+    ...(paymentEntity?.notes || {})
+  };
+
+  const paymentLinkId = paymentLinkEntity?.id || null;
+  const paymentId = paymentEntity?.id || null;
+  const orderId = paymentEntity?.order_id || null;
+  const refCode = notes.ref_code || null;
+  const noteCustomerId = notes.customer_id || null;
+
+  const customers = db.getAllCustomers();
+  const matched =
+    (paymentLinkId && customers.find((c) => c.paymentLinkId === paymentLinkId)) ||
+    (orderId && customers.find((c) => c.orderId === orderId)) ||
+    (noteCustomerId && customers.find((c) => c.id === noteCustomerId)) ||
+    (refCode && customers.find((c) => c.refCode === refCode)) ||
+    null;
+
+  let updatedCustomer = matched;
+  if (matched) {
+    updatedCustomer = db.updateCustomer(matched.id, {
+      paymentStatus: "Paid",
+      paidAt: new Date().toISOString(),
+      ...(paymentId ? { paymentId } : {}),
+      ...(orderId ? { orderId } : {}),
+      ...(paymentLinkId ? { paymentLinkId } : {})
+    });
+  }
+
+  const amountPaise = paymentEntity?.amount ?? paymentLinkEntity?.amount ?? null;
+  const callbackResult = await notifyMedrepPaymentPaid(
+    {
+      event,
+      ref_code: refCode || updatedCustomer?.refCode || null,
+      customer_id: updatedCustomer?.id || noteCustomerId || null,
+      payment_link_id: paymentLinkId || updatedCustomer?.paymentLinkId || null,
+      payment_id: paymentId,
+      order_id: orderId,
+      amount: amountPaise !== null ? Math.round(Number(amountPaise)) / 100 : updatedCustomer?.totalAmount ?? null,
+      amount_paise: amountPaise,
+      status: "paid",
+      paid_at: new Date().toISOString()
+    },
+    updatedCustomer?.medrepCallbackUrl
+  );
+
+  return res.json({
+    ok: true,
+    event,
+    handled: Boolean(updatedCustomer),
+    callback: callbackResult
+  });
+});
+
 // Serve the built React (Vite) frontend in production (single-server hosting like Hostinger)
 const frontendDist = path.join(__dirname, "../frontend/dist");
 if (fs.existsSync(frontendDist)) {
@@ -784,4 +1119,8 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app };
+module.exports = {
+  app,
+  notifyMedrepPaymentPaid,
+  getAllowedMedrepCallbackUrl
+};
