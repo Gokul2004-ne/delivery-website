@@ -11,6 +11,7 @@ export default function PayNowButton({
   receipt,
   customer,
   productAmount,
+  redeemCode,
   description = "Order Payment",
   disabled = false,
   label = "Pay Now",
@@ -55,7 +56,8 @@ export default function PayNowButton({
       const order = await createOrder({
         amount: amountInPaise,
         currency,
-        receipt: receipt || `rcpt_${Date.now()}`
+        receipt: receipt || `rcpt_${Date.now()}`,
+        redeemCode
       });
 
       const options = {
@@ -88,7 +90,8 @@ export default function PayNowButton({
               razorpay_order_id: response.razorpay_order_id,
               razorpay_signature: response.razorpay_signature,
               customerId: customer?.id,
-              productAmount
+              productAmount,
+              ...(redeemCode ? { redeemCode } : {})
             });
             setStatusText("");
             onSuccess?.(verification);

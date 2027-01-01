@@ -139,9 +139,67 @@ function getRazorpayClient() {
   });
 }
 
+/**
+ * Verifies an optional private redeem code against process.env.REDEEM_CODE
+ * using constant-time comparison so the code is never exposed to the frontend.
+ */
+function isValidRedeemCode(input) {
+  const configured = process.env.REDEEM_CODE;
+  if (!configured || typeof input !== "string") return false;
+  const submitted = input.trim();
+  if (!submitted) return false;
+
+  const expectedBuf = Buffer.from(configured, "utf8");
+  const actualBuf = Buffer.from(submitted, "utf8");
+  return (
+    expectedBuf.length === actualBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, actualBuf)
+  );
+}
+
+function getRedeemTotalInr() {
+  const val = Number(process.env.REDEEM_TOTAL_INR);
+  return Number.isFinite(val) && val >= 1 ? val : 7;
+}
+
+// Simple per-IP throttle for failed redeem code attempts
+const redeemAttempts = new Map();
+function isRedeemRateLimited(ip) {
+  const now = Date.now();
+  const entry = redeemAttempts.get(ip);
+  if (!entry || now - entry.windowStart > 60000) return false;
+  return entry.count >= 10;
+}
+function recordRedeemFailure(ip) {
+  const now = Date.now();
+  const entry = redeemAttempts.get(ip);
+  if (!entry || now - entry.windowStart > 60000) {
+    redeemAttempts.set(ip, { count: 1, windowStart: now });
+  } else {
+    entry.count += 1;
+  }
+}
+
 // Health check
 app.get("/api/health", (req, res) => {
   res.json({ ok: true });
+});
+
+// POST /api/apply-redeem - Validate optional redeem code on the backend only
+app.post("/api/apply-redeem", (req, res) => {
+  const ip = req.ip || req.socket?.remoteAddress || "unknown";
+  if (isRedeemRateLimited(ip)) {
+    return res.status(429).json({ valid: false, error: "Too many attempts. Try again later." });
+  }
+
+  const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+  if (!code || !isValidRedeemCode(code)) {
+    recordRedeemFailure(ip);
+    return res.status(400).json({ valid: false, error: "Invalid redeem code." });
+  }
+
+  redeemAttempts.delete(ip);
+  return res.json({ valid: true, total: getRedeemTotalInr() });
 });
 
 // GET /api/config - Expose ONLY the public Razorpay Key ID (never KEY_SECRET)
@@ -454,7 +512,26 @@ app.post("/api/customers/:id/generate-link", async (req, res) => {
     }
 
     const deliveryCharge = breakdown.total;
-    const total = Math.round((productAmount + deliveryCharge) * 100) / 100;
+    const rawRedeemCode =
+      typeof req.body?.redeemCode === "string" ? req.body.redeemCode.trim() : "";
+    let redeemApplied = false;
+
+    if (rawRedeemCode) {
+      const ip = req.ip || req.socket?.remoteAddress || "unknown";
+      if (isRedeemRateLimited(ip)) {
+        return res.status(429).json({ error: "Too many attempts. Try again later." });
+      }
+      if (!isValidRedeemCode(rawRedeemCode)) {
+        recordRedeemFailure(ip);
+        return res.status(400).json({ error: "Invalid redeem code." });
+      }
+      redeemAttempts.delete(ip);
+      redeemApplied = true;
+    }
+
+    const total = redeemApplied
+      ? getRedeemTotalInr()
+      : Math.round((productAmount + deliveryCharge) * 100) / 100;
 
     const razorpay = getRazorpayClient();
 
@@ -464,7 +541,9 @@ app.post("/api/customers/:id/generate-link", async (req, res) => {
     const paymentLink = await razorpay.paymentLink.create({
       amount: amountInPaise,
       currency: "INR",
-      description: `Order for ${customer.name}: Product ₹${productAmount} + Delivery ₹${deliveryCharge}`,
+      description: redeemApplied
+        ? `Order for ${customer.name} (Total ₹${total})`
+        : `Order for ${customer.name}: Product ₹${productAmount} + Delivery ₹${deliveryCharge}`,
       customer: {
         name: customer.name,
         contact: `+91${customer.phone}`
@@ -472,7 +551,8 @@ app.post("/api/customers/:id/generate-link", async (req, res) => {
       notes: {
         product_amount: String(productAmount),
         delivery_charge: String(deliveryCharge),
-        distance_km: String(breakdown.distanceKm)
+        distance_km: String(breakdown.distanceKm),
+        ...(redeemApplied ? { redeem_applied: "true" } : {})
       },
       notify: {
         sms: false,
@@ -515,7 +595,27 @@ app.post("/api/customers/:id/generate-link", async (req, res) => {
 
 // POST /api/create-order - Create a Razorpay Standard Checkout order
 app.post("/api/create-order", async (req, res) => {
-  const rawAmount = Number(req.body?.amount);
+  const rawRedeemCode =
+    typeof req.body?.redeemCode === "string" ? req.body.redeemCode.trim() : "";
+  let redeemApplied = false;
+
+  if (rawRedeemCode) {
+    const ip = req.ip || req.socket?.remoteAddress || "unknown";
+    if (isRedeemRateLimited(ip)) {
+      return res.status(429).json({ error: "Too many attempts. Try again later." });
+    }
+    if (!isValidRedeemCode(rawRedeemCode)) {
+      recordRedeemFailure(ip);
+      return res.status(400).json({ error: "Invalid redeem code." });
+    }
+    redeemAttempts.delete(ip);
+    redeemApplied = true;
+  }
+
+  const rawAmount = redeemApplied
+    ? Math.round(getRedeemTotalInr() * 100)
+    : Number(req.body?.amount);
+
   if (!Number.isInteger(rawAmount) || rawAmount < 100) {
     return res.status(400).json({
       error: "Amount must be an integer of at least 100 paise (₹1)."
@@ -563,7 +663,8 @@ app.post("/api/verify-payment", (req, res) => {
     razorpay_payment_id,
     razorpay_signature,
     customerId,
-    productAmount
+    productAmount,
+    redeemCode
   } = req.body || {};
 
   if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
@@ -612,13 +713,16 @@ app.post("/api/verify-payment", (req, res) => {
       };
 
       const parsedProduct = Number(productAmount);
+      const redeemApplied = isValidRedeemCode(redeemCode);
       if (Number.isFinite(parsedProduct) && parsedProduct > 0) {
         const fee = calculateDeliveryFee(existing.distanceKm, db.getSurgeEnabled());
         if (fee && !fee.outOfRange) {
           const cleanProduct = Math.round(parsedProduct * 100) / 100;
           updates.productAmount = cleanProduct;
           updates.billedDeliveryCharge = fee.total;
-          updates.totalAmount = Math.round((cleanProduct + fee.total) * 100) / 100;
+          updates.totalAmount = redeemApplied
+            ? getRedeemTotalInr()
+            : Math.round((cleanProduct + fee.total) * 100) / 100;
         }
       }
 

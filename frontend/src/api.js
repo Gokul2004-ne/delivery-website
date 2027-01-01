@@ -59,10 +59,14 @@ export function fetchDeliveryFee(id, surge) {
   return request(`/customers/${id}/delivery-fee?surge=${Boolean(surge)}`);
 }
 
-export function generatePaymentLink(id, productAmount, surge) {
+export function generatePaymentLink(id, productAmount, surge, redeemCode) {
   return request(`/customers/${id}/generate-link`, {
     method: "POST",
-    body: JSON.stringify({ productAmount, surge: Boolean(surge) })
+    body: JSON.stringify({
+      productAmount,
+      surge: Boolean(surge),
+      ...(redeemCode ? { redeemCode } : {})
+    })
   });
 }
 
@@ -80,10 +84,22 @@ export function reverseGeocodeCoords(lat, lng) {
   return request(`/reverse-geocode?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`);
 }
 
-export function createOrder({ amount, currency = "INR", receipt }) {
+export function createOrder({ amount, currency = "INR", receipt, redeemCode }) {
   return request("/create-order", {
     method: "POST",
-    body: JSON.stringify({ amount, currency, receipt })
+    body: JSON.stringify({
+      amount,
+      currency,
+      receipt,
+      ...(redeemCode ? { redeemCode } : {})
+    })
+  });
+}
+
+export function applyRedeemCode(code) {
+  return request("/apply-redeem", {
+    method: "POST",
+    body: JSON.stringify({ code })
   });
 }
 

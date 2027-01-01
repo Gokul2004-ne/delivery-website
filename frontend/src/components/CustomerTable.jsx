@@ -118,9 +118,25 @@ export default function CustomerTable({
                         {customer.productAmount !== null &&
                           customer.productAmount !== undefined && (
                             <div className="text-xs font-semibold text-slate-700">
-                              Product ₹{customer.productAmount} + Delivery ₹
-                              {customer.billedDeliveryCharge ?? customer.deliveryCharge} = ₹
-                              {customer.totalAmount}
+                              {Number(customer.totalAmount) !==
+                              Math.round(
+                                (Number(customer.productAmount) +
+                                  Number(customer.billedDeliveryCharge ?? customer.deliveryCharge)) *
+                                  100
+                              ) /
+                                100 ? (
+                                <>
+                                  Product ₹{customer.productAmount} + Delivery ₹
+                                  {customer.billedDeliveryCharge ?? customer.deliveryCharge}{" "}
+                                  &rarr; Total ₹{customer.totalAmount}
+                                </>
+                              ) : (
+                                <>
+                                  Product ₹{customer.productAmount} + Delivery ₹
+                                  {customer.billedDeliveryCharge ?? customer.deliveryCharge} = ₹
+                                  {customer.totalAmount}
+                                </>
+                              )}
                             </div>
                           )}
 

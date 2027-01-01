@@ -142,11 +142,16 @@ export default function DashboardPage() {
     }
   }
 
-  async function handleConfirmGenerateLink(customer, productAmount) {
+  async function handleConfirmGenerateLink(customer, productAmount, redeemCode) {
     setIsGenerating(true);
     setApiError("");
     try {
-      const data = await generatePaymentLink(customer.id, productAmount, surgeEnabled);
+      const data = await generatePaymentLink(
+        customer.id,
+        productAmount,
+        surgeEnabled,
+        redeemCode
+      );
       setCustomers((prev) =>
         prev.map((item) => (item.id === customer.id ? data.customer : item))
       );

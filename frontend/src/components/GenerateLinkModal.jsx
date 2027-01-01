@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from "react";
-import { fetchDeliveryFee } from "../api";
+import { applyRedeemCode, fetchDeliveryFee } from "../api";
 import PayNowButton from "./PayNowButton";
 
 /**
  * Popup with Product Amount input, auto-calculated read-only Delivery Charge breakdown,
- * live Total = Product Amount + Delivery Charge, and "Confirm & Generate" button.
+ * optional Redeem Code (validated strictly on the backend), live Total, and payment actions.
  */
 export default function GenerateLinkModal({
   customer,
@@ -16,6 +16,13 @@ export default function GenerateLinkModal({
 }) {
   const [breakdown, setBreakdown] = useState(null);
   const [productAmount, setProductAmount] = useState("");
+  const [redeemInput, setRedeemInput] = useState("");
+  const [appliedRedeemCode, setAppliedRedeemCode] = useState("");
+  const [overrideTotal, setOverrideTotal] = useState(null);
+  const [redeemMessage, setRedeemMessage] = useState("");
+  const [redeemError, setRedeemError] = useState("");
+  const [isApplyingRedeem, setIsApplyingRedeem] = useState(false);
+
   const [isLoadingFee, setIsLoadingFee] = useState(false);
   const [error, setError] = useState("");
 
@@ -23,11 +30,22 @@ export default function GenerateLinkModal({
     if (!customer) {
       setBreakdown(null);
       setProductAmount("");
+      setRedeemInput("");
+      setAppliedRedeemCode("");
+      setOverrideTotal(null);
+      setRedeemMessage("");
+      setRedeemError("");
       setError("");
       return;
     }
 
     setProductAmount(customer.productAmount ? String(customer.productAmount) : "");
+    setRedeemInput("");
+    setAppliedRedeemCode("");
+    setOverrideTotal(null);
+    setRedeemMessage("");
+    setRedeemError("");
+
     let cancelled = false;
 
     async function loadFee() {
@@ -60,9 +78,49 @@ export default function GenerateLinkModal({
   const numericProduct = Number(productAmount);
   const validProduct = Number.isFinite(numericProduct) && numericProduct > 0;
   const deliveryTotal = breakdown ? breakdown.total : 0;
-  const liveTotal = validProduct
+  const standardTotal = validProduct
     ? Math.round((numericProduct + deliveryTotal) * 100) / 100
     : deliveryTotal;
+  const liveTotal = overrideTotal !== null ? overrideTotal : standardTotal;
+
+  async function handleApplyRedeem() {
+    const trimmed = redeemInput.trim();
+    if (!trimmed) {
+      setRedeemError("Enter a redeem code.");
+      setRedeemMessage("");
+      return;
+    }
+
+    setIsApplyingRedeem(true);
+    setRedeemError("");
+    setRedeemMessage("");
+    try {
+      const data = await applyRedeemCode(trimmed);
+      if (data.valid) {
+        setAppliedRedeemCode(trimmed);
+        setOverrideTotal(data.total);
+        setRedeemMessage(`Redeem code applied. Total updated to ₹${data.total}.`);
+      } else {
+        setAppliedRedeemCode("");
+        setOverrideTotal(null);
+        setRedeemError("Invalid redeem code.");
+      }
+    } catch (err) {
+      setAppliedRedeemCode("");
+      setOverrideTotal(null);
+      setRedeemError(err.message || "Invalid redeem code.");
+    } finally {
+      setIsApplyingRedeem(false);
+    }
+  }
+
+  function handleRemoveRedeem() {
+    setRedeemInput("");
+    setAppliedRedeemCode("");
+    setOverrideTotal(null);
+    setRedeemMessage("");
+    setRedeemError("");
+  }
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -73,7 +131,11 @@ export default function GenerateLinkModal({
 
     setError("");
     try {
-      await onConfirmGenerate(customer, Math.round(numericProduct * 100) / 100);
+      await onConfirmGenerate(
+        customer,
+        Math.round(numericProduct * 100) / 100,
+        appliedRedeemCode || undefined
+      );
     } catch (err) {
       setError(err.message || "Failed to generate payment link.");
     }
@@ -81,12 +143,12 @@ export default function GenerateLinkModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/50 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="generate-modal-title"
     >
-      <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+      <div className="my-6 w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
         <div className="mb-3 flex items-center justify-between">
           <h2 id="generate-modal-title" className="text-lg font-bold text-slate-900">
             Generate Payment Link
@@ -143,6 +205,55 @@ export default function GenerateLinkModal({
               />
             </div>
 
+            {/* Optional Redeem Code (verified strictly server-side; no hints displayed) */}
+            <div>
+              <label
+                htmlFor="redeem-code"
+                className="mb-1 block text-xs font-medium text-slate-600"
+              >
+                Redeem Code (Optional)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="redeem-code"
+                  type="password"
+                  autoComplete="off"
+                  value={redeemInput}
+                  disabled={Boolean(appliedRedeemCode) || isApplyingRedeem}
+                  onChange={(e) => {
+                    setRedeemInput(e.target.value);
+                    setRedeemError("");
+                  }}
+                  placeholder="Enter code"
+                  className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-200 disabled:bg-slate-100"
+                />
+                {appliedRedeemCode ? (
+                  <button
+                    type="button"
+                    onClick={handleRemoveRedeem}
+                    className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Remove
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleApplyRedeem}
+                    disabled={isApplyingRedeem}
+                    className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {isApplyingRedeem ? "Checking..." : "Apply"}
+                  </button>
+                )}
+              </div>
+              {redeemMessage && (
+                <p className="mt-1 text-xs font-medium text-emerald-700">{redeemMessage}</p>
+              )}
+              {redeemError && (
+                <p className="mt-1 text-xs font-medium text-rose-600">{redeemError}</p>
+              )}
+            </div>
+
             {/* Read-only Delivery Charge Breakdown */}
             <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
               <div className="flex justify-between font-semibold text-slate-800">
@@ -177,6 +288,12 @@ export default function GenerateLinkModal({
                 <span>Delivery Charge:</span>
                 <span className="font-medium">₹{deliveryTotal}</span>
               </div>
+              {overrideTotal !== null && (
+                <div className="flex justify-between text-emerald-700">
+                  <span>Redeem Applied:</span>
+                  <span className="font-semibold">Total overridden to ₹{overrideTotal}</span>
+                </div>
+              )}
               <div className="flex justify-between border-t border-emerald-200 pt-2 text-base font-bold text-slate-900">
                 <span>Total to Pay:</span>
                 <span>₹{liveTotal}</span>
@@ -203,7 +320,12 @@ export default function GenerateLinkModal({
                 receipt={`ord_${customer.id}_${Date.now()}`.slice(0, 40)}
                 customer={customer}
                 productAmount={validProduct ? Math.round(numericProduct * 100) / 100 : undefined}
-                description={`Order for ${customer.name}: Product ₹${validProduct ? Math.round(numericProduct * 100) / 100 : 0} + Delivery ₹${deliveryTotal}`}
+                redeemCode={appliedRedeemCode || undefined}
+                description={
+                  appliedRedeemCode
+                    ? `Order for ${customer.name} (Total ₹${liveTotal})`
+                    : `Order for ${customer.name}: Product ₹${validProduct ? Math.round(numericProduct * 100) / 100 : 0} + Delivery ₹${deliveryTotal}`
+                }
                 disabled={isGenerating}
                 label="Pay Now"
                 onBeforeOpen={() => {
